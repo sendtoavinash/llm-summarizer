@@ -6,9 +6,16 @@ server:
   port: 8082
 
 openai:
-  api:
-    key: ${OPENAI_API_KEY:demo-key}
-    timeout: 5s
+  api-key: ${OPENAI_API_KEY:demo-key}
+  base-url: https://api.openai.com/v1
+  # Cheaper, faster model keeps latency and cost down. Override per environment.
+  model: gpt-4o-mini
+  max-tokens: 300
+  temperature: 0.2
+  timeout: 15s
+  max-retries: 2
+  # Auto-enables when api-key is the demo placeholder; force with true.
+  mock: ${OPENAI_MOCK:false}
 
 logging:
   level:

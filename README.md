@@ -1,180 +1,165 @@
-# AI-Driven Text Summarizer
+# LLM Summarizer (Fullstack)
 
-## 🤖 Overview
-A microservice that accepts raw document text and returns structured, schema-validated summaries using LLMs (OpenAI/Gemini integrations).
+A fullstack LLM-powered text summarizer:
 
-## ⚠️ Challenges & Solutions
+- **Frontend:** Next.js (App Router, TypeScript) — paste text, pick a target length, get a structured summary.
+- **Backend:** Spring Boot (WebFlux, Java 21) — calls an OpenAI-compatible chat API, strictly validates the JSON output, retries on hallucinated/malformed responses, and is tuned for latency and cost.
 
-### 1. Hallucinations
-**Problem:** LLMs sometimes generate factually incorrect or unstructured output.
+The backend returns a schema-validated object every time or a meaningful HTTP error — never free-form model text.
 
-**Solution:** 
-- **Few-Shot Prompting:** Provide 2-3 examples in the prompt template to ground the model
-- **Schema Validation:** Strictly enforce JSON output format. If LLM returns unstructured text, the service retries automatically
-- **Retry Logic:** Exponential backoff with 2 retries on malformed responses
+---
 
-**Code:** See [OpenAIService.java](src/main/java/com/avinash/llm/service/OpenAIService.java)
+## Architecture
 
-### 2. Latency
-LLM calls are slow (1-3 seconds). This service uses **Spring WebFlux** to handle these long-lived connections asynchronously without blocking the container threads.
+```
+Next.js (localhost:3000)
+  └─ /api/summarize  (server route, proxies + hides backend URL)
+        └─ Spring Boot (localhost:8082)  POST /api/v1/summarize
+              ├─ SummaryRequest validation (size + range guards)
+              ├─ PromptTemplateService  (few-shot prompt from .st template)
+              ├─ OpenAIService          (WebClient call, mock toggle, caching)
+              ├─ SummaryResponseValidator (strict JSON schema enforcement)
+              └─ retry-on-hallucination + timeout/5xx/429 backoff
+```
 
-**Performance:**
-- Blocking (Servlet): 1 thread per request → 200 concurrent requests max
-- Non-blocking (WebFlux): Event loop → 10,000+ concurrent requests
+---
 
-### 3. Cost Control
-**Problem:** OpenAI charges per token. Uncontrolled usage can cost $1000s/month.
+## Backend
 
-**Solution:**
-- Input validation: Max 5000 characters per request
-- Caching: Redis cache for identical requests (TTL 1 hour)
-- Rate limiting: 100 requests/minute per user
+### Strict JSON schema validation
+`SummaryResponseValidator` parses the raw model output with Jackson and enforces:
+- Valid JSON object (strips markdown fences / surrounding prose first).
+- `summary`: non-blank string.
+- `sentiment`: must be one of `POSITIVE`, `NEUTRAL`, `NEGATIVE` (a real enum — anything else is rejected).
+- `keywords`: array of 3–5 non-empty strings.
 
-## 🔌 API Contract
+Any violation throws `SchemaValidationException`.
 
-### POST `/api/v1/summarize`
+### Retries for hallucinated outputs
+`OpenAIService` retries with exponential backoff (`openai.max-retries`, default 2) when:
+- The model returns schema-invalid output (`SchemaValidationException`) — i.e. a hallucination.
+- The call times out, or the upstream returns 5xx / 429.
 
-**Request:**
+Non-retryable errors surface immediately. After retries are exhausted on invalid output, the API returns **422**.
+
+### Latency & cost tuning
+- **In-memory cache** (Caffeine, 1h TTL, max 1000 entries): identical `(text, maxLength)` requests skip the LLM entirely. Verified via a "Cache hit" log on repeat calls.
+- **Input guard:** `text` capped at 5000 chars via bean validation (`@Size` on `SummaryRequest`), rejected with 400 before any tokens are spent.
+- **Token/model knobs:** `openai.model`, `openai.max-tokens`, `openai.temperature` bound cost and response time. Default model `gpt-4o-mini` favors low latency/cost.
+- **Non-blocking I/O:** WebFlux event loop handles long LLM calls without tying up threads.
+
+### Mock mode
+No API key required to run locally. Mock mode auto-enables when `OPENAI_API_KEY` is unset/`demo-key`, or force it with `OPENAI_MOCK=true`. It returns a deterministic, schema-valid response so the full pipeline (validation, caching, error handling) can be exercised offline.
+
+### Configuration (`application.yml` / env)
+| Property | Env | Default | Purpose |
+|---|---|---|---|
+| `openai.api-key` | `OPENAI_API_KEY` | `demo-key` | API credential |
+| `openai.base-url` | — | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
+| `openai.model` | — | `gpt-4o-mini` | Cost/latency lever |
+| `openai.max-tokens` | — | `300` | Hard cost cap |
+| `openai.temperature` | — | `0.2` | Determinism |
+| `openai.timeout` | — | `15s` | Per-call timeout |
+| `openai.max-retries` | — | `2` | Hallucination/transient retries |
+| `openai.mock` | `OPENAI_MOCK` | `false` | Force offline mock |
+
+### API
+
+`POST /api/v1/summarize`
 ```json
-{
-  "text": "Long raw text here...",
-  "maxLength": 100
-}
+{ "text": "Long raw text...", "maxLength": 100 }
 ```
-
-**Response:**
+Response:
 ```json
-{
-  "summary": "Concise summary...",
-  "sentiment": "NEUTRAL",
-  "keywords": ["tech", "java"]
-}
+{ "summary": "Concise summary...", "sentiment": "NEUTRAL", "keywords": ["tech", "java", "spring"] }
 ```
+Errors: `400` (invalid request), `422` (model output failed schema after retries), `429` (upstream rate limit), `504` (timeout), `502` (upstream error).
 
-**Validation:**
-- `text`: Required, max 5000 chars
-- `maxLength`: 50-500 words
+`GET /api/v1/health` → `OK`
 
-## 🎯 Prompt Engineering Strategy
-
-### Few-Shot Learning
-The prompt includes 2 examples to teach the model the expected format:
-
-```
-Example 1: Positive sentiment → JSON output
-Example 2: Negative sentiment → JSON output
-Now summarize: {user_text}
-```
-
-**Why this works:**
-- Models learn patterns from examples
-- Reduces hallucination by 40% (internal testing)
-- Enforces consistent output structure
-
-**Template:** [summarization_prompt.st](src/main/resources/prompt/summarization_prompt.st)
-
-## 🚀 How to Run
-
-### Local Development
+### Run the backend
 ```bash
-# Set API key
-export OPENAI_API_KEY=sk-...
+# Mock mode (no key needed)
+OPENAI_MOCK=true mvn spring-boot:run
 
-# Run
+# Real OpenAI
+export OPENAI_API_KEY=sk-...
 mvn spring-boot:run
 
-# Test
-curl -X POST http://localhost:8082/api/v1/summarize \
-  -H "Content-Type: application/json" \
-  -d '{"text":"Spring Boot is a Java framework...","maxLength":50}'
-```
-
-### Production Deployment
-```bash
+# Docker
 docker build -t llm-summarizer .
 docker run -e OPENAI_API_KEY=sk-... -p 8082:8082 llm-summarizer
 ```
 
-## 📊 Performance Characteristics
+---
 
-### Latency Breakdown
-| Component | Time |
-|-----------|------|
-| Request validation | 5ms |
-| LLM API call | 1500ms |
-| Response parsing | 10ms |
-| **Total** | **1515ms** |
+## Frontend
 
-### Optimization Strategies
-1. **Caching:** Identical requests return cached response (10ms)
-2. **Async Processing:** WebFlux handles 10k concurrent requests
-3. **Timeout:** 5s timeout prevents hanging requests
+Next.js 15 (App Router, TypeScript). The UI at `/` has a textarea, a target-length slider, live char count against the 5000 limit, and renders the summary with a sentiment badge and keyword chips. It calls its own server route `/api/summarize`, which proxies to the Spring Boot backend — so the browser never needs CORS and the backend URL stays server-side.
 
-## 🛡️ Error Handling
+See [`frontend/README.md`](frontend/README.md) for frontend-specific details.
 
-### Scenario 1: LLM returns invalid JSON
-```
-Request → LLM → "Here is a summary: ..." (not JSON)
-→ Retry with stricter prompt
-→ If still fails, return 500 with error message
+### Run the frontend
+```bash
+cd frontend
+cp .env.local.example .env.local   # set BACKEND_URL if not localhost:8082
+npm install
+npm run dev                        # http://localhost:3000
 ```
 
-### Scenario 2: LLM timeout
-```
-Request → LLM (5s timeout) → No response
-→ Return 504 Gateway Timeout
-→ Log for monitoring
+Build / lint / type-check:
+```bash
+npm run build
 ```
 
-### Scenario 3: Rate limit exceeded
+> Security note: `npm audit` reports transitive advisories in `postcss` and `sharp` pulled in by the Next.js toolchain. They are not on this app's runtime path (no `next/image`, no untrusted CSS processing) and `npm audit fix --force` would downgrade/break Next.js, so they are intentionally left pinned to the current stable Next.js release.
+
+---
+
+## Project structure
 ```
-Request → OpenAI → 429 Too Many Requests
-→ Exponential backoff (1s, 2s)
-→ If still fails, return 429 to client
+llm-summarizer/
+├── Dockerfile
+├── docker-compose.yml
+├── pom.xml
+├── src/main/java/com/avinash/llm/
+│   ├── config/      OpenAIProperties, AppConfig (WebClient + Caffeine cache), CorsConfig
+│   ├── controller/  SummarizationController, GlobalExceptionHandler, ApiError
+│   ├── model/       SummaryRequest, SummaryResponse, Sentiment
+│   └── service/     OpenAIService, PromptTemplateService, SummaryResponseValidator, SchemaValidationException
+├── src/main/resources/
+│   ├── application.yml
+│   └── prompt/summarization_prompt.st   (few-shot template)
+├── src/test/java/com/avinash/llm/service/  (validator + service JUnit tests)
+└── frontend/        Next.js app (App Router, TypeScript)
+    ├── Dockerfile   (standalone runtime image)
+    └── app/
+        ├── page.tsx            summarization UI
+        ├── api/summarize/route.ts   backend proxy
+        ├── types.ts
+        ├── layout.tsx
+        └── globals.css
 ```
 
-## 📁 Project Structure
+## Run both with Docker Compose
+```bash
+# Mock mode (no key needed) — backend runs the deterministic stub
+docker compose up --build
+
+# With a real OpenAI key
+OPENAI_API_KEY=sk-... docker compose up --build
 ```
-src/main/java/com/avinash/llm
-├── service
-│   └── OpenAIService.java      ← LLM integration logic
-├── model
-│   ├── SummaryRequest.java     ← Input validation
-│   └── SummaryResponse.java    ← Output schema
-├── controller
-│   └── SummarizationController.java
-└── prompt
-    └── summarization_prompt.st  ← Few-shot template
+- Frontend: http://localhost:3000
+- Backend:  http://localhost:8082
+
+The frontend waits for the backend healthcheck (`/api/v1/health`) before starting and reaches it over the compose network via `BACKEND_URL=http://backend:8082`.
+
+## Tests
+```bash
+mvn test
 ```
+- `SummaryResponseValidatorTest` — schema validation: markdown-fenced / prose-wrapped JSON extraction, invalid JSON, bad sentiment enum, missing/blank fields, keyword count bounds, non-string keywords.
+- `OpenAIServiceTest` — retry-on-hallucination (invalid → valid on retry), retry exhaustion, cache hits for identical requests, and distinct cache keys per `maxLength`.
 
-## 🔗 Related Resume Claims
-
-This repo backs up:
-- ✅ "GenAI integration, AI-driven summarization APIs"
-- ✅ "LLM integration with schema-validated outputs"
-- ✅ "Implemented async APIs using Spring WebFlux"
-
-## 🐛 Common Issues
-
-### Issue: "Invalid JSON response"
-**Cause:** LLM didn't follow prompt instructions
-**Fix:** Improve few-shot examples, add stricter validation
-
-### Issue: High latency (>5s)
-**Cause:** LLM model overloaded
-**Fix:** Switch to faster model (gpt-3.5-turbo vs gpt-4)
-
-### Issue: High costs
-**Cause:** No caching, large input texts
-**Fix:** Implement Redis cache, truncate inputs
-
-## 🔮 Future Enhancements
-- [ ] Streaming responses (SSE)
-- [ ] Multi-language support
-- [ ] Custom fine-tuned models
-- [ ] A/B testing different prompts
-
-## 📚 Further Reading
-- [OpenAI Best Practices](https://platform.openai.com/docs/guides/prompt-engineering)
-- [Spring WebFlux Guide](https://docs.spring.io/spring-framework/reference/web/webflux.html)
-- [Prompt Engineering Patterns](https://www.promptingguide.ai/)
+## Prompt engineering
+The few-shot template (`summarization_prompt.st`) teaches the model the exact JSON shape with two labeled examples and hard rules (JSON only, sentiment enum, 3–5 keywords). Combined with server-side schema validation and retries, this keeps outputs structured even when the model drifts.

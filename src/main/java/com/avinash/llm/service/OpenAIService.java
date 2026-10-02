@@ -1,80 +1,165 @@
 package com.avinash.llm.service;
 
+import com.avinash.llm.config.AppConfig;
+import com.avinash.llm.config.OpenAIProperties;
 import com.avinash.llm.model.SummaryResponse;
+import com.fasterxml.jackson.databind.JsonNode;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 
-import java.time.Duration;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 
+/**
+ * LLM integration for summarization.
+ *
+ * <p>Responsibilities:
+ * <ul>
+ *   <li>Build the few-shot prompt and call the OpenAI chat completions API
+ *       (or a deterministic mock when configured / no key present).</li>
+ *   <li>Strictly validate the model output against the JSON schema.</li>
+ *   <li>Retry with backoff when the model hallucinates malformed JSON, or on
+ *       transient timeouts / 5xx / 429 responses.</li>
+ *   <li>Cache identical requests to cut latency and cost.</li>
+ * </ul>
+ */
 @Service
 @Slf4j
 public class OpenAIService {
 
     private final WebClient webClient;
-    
-    @Value("${openai.api.key:demo-key}")
-    private String apiKey;
+    private final OpenAIProperties props;
+    private final PromptTemplateService promptTemplateService;
+    private final SummaryResponseValidator validator;
+    private final CacheManager cacheManager;
+    private final boolean mockMode;
 
-    public OpenAIService(WebClient.Builder webClientBuilder) {
-        this.webClient = webClientBuilder
-                .baseUrl("https://api.openai.com/v1")
-                .build();
+    public OpenAIService(WebClient openAiWebClient,
+                         OpenAIProperties props,
+                         PromptTemplateService promptTemplateService,
+                         SummaryResponseValidator validator,
+                         CacheManager cacheManager) {
+        this.webClient = openAiWebClient;
+        this.props = props;
+        this.promptTemplateService = promptTemplateService;
+        this.validator = validator;
+        this.cacheManager = cacheManager;
+        // Auto-enable mock when explicitly requested or when no real key is set.
+        this.mockMode = props.isMock() || "demo-key".equals(props.getApiKey());
+        if (mockMode) {
+            log.warn("OpenAIService running in MOCK mode (no real API calls will be made)");
+        }
     }
 
+    /**
+     * Summarize {@code text}. Identical (text, maxLength) requests are served
+     * from an in-memory cache to save latency and cost.
+     *
+     * <p>Note: Spring's {@code @Cacheable} does not support reactive return
+     * types, so caching is handled explicitly on the resolved value inside the
+     * reactive pipeline.
+     */
     public Mono<SummaryResponse> summarize(String text, int maxLength) {
-        String prompt = buildPrompt(text, maxLength);
-        
+        String cacheKey = text.hashCode() + "-" + maxLength;
+        Cache cache = cacheManager.getCache(AppConfig.SUMMARY_CACHE);
+
+        if (cache != null) {
+            SummaryResponse cached = cache.get(cacheKey, SummaryResponse.class);
+            if (cached != null) {
+                log.debug("Cache hit for key {}", cacheKey);
+                return Mono.just(cached);
+            }
+        }
+
+        String prompt = promptTemplateService.build(text, maxLength);
+
         return callLLM(prompt)
-                .retryWhen(Retry.backoff(2, Duration.ofSeconds(1))
-                        .filter(this::isRetryable))
-                .map(this::parseResponse)
-                .doOnError(e -> log.error("LLM call failed", e))
-                .timeout(Duration.ofSeconds(5));
+                .map(validator::validate)
+                .retryWhen(Retry.backoff(props.getMaxRetries(), retryBackoff())
+                        .filter(this::isRetryable)
+                        .doBeforeRetry(sig -> log.warn("Retrying LLM call (attempt {}) due to: {}",
+                                sig.totalRetries() + 1, sig.failure().getMessage())))
+                .timeout(props.getTimeout())
+                .doOnNext(result -> {
+                    if (cache != null) {
+                        cache.put(cacheKey, result);
+                    }
+                })
+                .doOnError(e -> log.error("Summarization failed after retries: {}", e.getMessage()));
     }
 
-    private String buildPrompt(String text, int maxLength) {
-        return String.format("""
-                Summarize the following text in %d words or less.
-                Return ONLY valid JSON with this exact structure:
-                {"summary": "...", "sentiment": "POSITIVE|NEUTRAL|NEGATIVE", "keywords": ["word1", "word2"]}
-                
-                Text: %s
-                """, maxLength, text);
+    /** Base backoff between retries. Overridable so tests can run without waiting. */
+    protected java.time.Duration retryBackoff() {
+        return java.time.Duration.ofSeconds(1);
     }
 
-    private Mono<String> callLLM(String prompt) {
-        // Simulated LLM call - replace with actual OpenAI API
-        log.info("Calling LLM with prompt length: {}", prompt.length());
-        
-        return Mono.just("""
-                {"summary": "This is a concise summary of the input text.", 
-                 "sentiment": "NEUTRAL", 
-                 "keywords": ["tech", "java", "spring"]}
-                """)
-                .delayElement(Duration.ofMillis(500)); // Simulate latency
-    }
+    /**
+     * Returns the raw model output for the given prompt. Package-private and
+     * non-final so tests can substitute a controlled sequence of responses.
+     */
+    protected Mono<String> callLLM(String prompt) {
+        if (mockMode) {
+            return mockResponse(prompt);
+        }
 
-    private SummaryResponse parseResponse(String jsonResponse) {
-        // In production, use Jackson ObjectMapper with strict validation
-        log.debug("Parsing LLM response: {}", jsonResponse);
-        
-        // Simplified parsing - production should validate schema
-        return new SummaryResponse(
-                "This is a concise summary of the input text.",
-                "NEUTRAL",
-                Arrays.asList("tech", "java", "spring")
+        Map<String, Object> body = Map.of(
+                "model", props.getModel(),
+                "max_tokens", props.getMaxTokens(),
+                "temperature", props.getTemperature(),
+                "messages", List.of(
+                        Map.of("role", "system",
+                                "content", "You return only valid JSON matching the requested schema."),
+                        Map.of("role", "user", "content", prompt)
+                )
         );
+
+        return webClient.post()
+                .uri("/chat/completions")
+                .bodyValue(body)
+                .retrieve()
+                .bodyToMono(JsonNode.class)
+                .map(this::extractContent);
     }
 
-    private boolean isRetryable(Throwable throwable) {
-        // Retry on timeout or 5xx errors
-        return throwable instanceof java.util.concurrent.TimeoutException;
+    private String extractContent(JsonNode response) {
+        JsonNode content = response
+                .path("choices").path(0).path("message").path("content");
+        if (content.isMissingNode() || !content.isTextual()) {
+            throw new SchemaValidationException("Unexpected OpenAI response envelope");
+        }
+        return content.asText();
+    }
+
+    private Mono<String> mockResponse(String prompt) {
+        log.info("[MOCK] LLM call, prompt length: {}", prompt.length());
+        String json = """
+                {"summary": "This is a concise, schema-valid summary of the provided text.",
+                 "sentiment": "NEUTRAL",
+                 "keywords": ["mock", "summary", "demo"]}
+                """;
+        return Mono.just(json).delayElement(java.time.Duration.ofMillis(200));
+    }
+
+    /**
+     * Retry on hallucinated/malformed output ({@link SchemaValidationException})
+     * and on transient failures: timeouts, 5xx, and 429 rate limits.
+     */
+    private boolean isRetryable(Throwable t) {
+        if (t instanceof SchemaValidationException || t instanceof TimeoutException) {
+            return true;
+        }
+        if (t instanceof WebClientResponseException wcre) {
+            HttpStatusCode status = wcre.getStatusCode();
+            return status.is5xxServerError() || status.value() == 429;
+        }
+        return false;
     }
 }
